@@ -1,0 +1,156 @@
+import matplotlib
+matplotlib.use("Agg")
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import streamlit as st
+
+st.set_page_config(page_title="A6 Supersonic Diffuser Analyzer", layout="wide")
+
+def theta_beta_m(beta, M1, gamma):
+    num = 2.0 * (1.0 / np.tan(beta)) * (M1**2 * np.sin(beta)**2 - 1.0)
+    den = M1**2 * (gamma + np.cos(2.0 * beta)) + 2.0
+    return np.arctan(num / den)
+
+def max_deflection_rad(M1, gamma):
+    betas = np.linspace(np.arcsin(1.0 / M1) + 1e-4, np.pi / 2.0 - 1e-4, 2000)
+    thetas = theta_beta_m(betas, M1, gamma)
+    idx = int(np.argmax(thetas))
+    return float(thetas[idx]), float(betas[idx])
+
+def weak_oblique_beta(M1, theta_deg, gamma):
+    if M1 <= 1.0:
+        return None
+    theta = np.radians(theta_deg)
+    theta_max, beta_max = max_deflection_rad(M1, gamma)
+    if theta > theta_max or theta <= 0:
+        return None
+    lo = np.arcsin(1.0 / M1) + 1e-5
+    hi = beta_max
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if theta_beta_m(mid, M1, gamma) < theta:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+def oblique_state(M1, theta_deg, gamma):
+    beta = weak_oblique_beta(M1, theta_deg, gamma)
+    if beta is None:
+        return None
+    theta = np.radians(theta_deg)
+    Mn1 = M1 * np.sin(beta)
+    Mn2 = np.sqrt((1.0 + 0.5 * (gamma - 1.0) * Mn1**2) / (gamma * Mn1**2 - 0.5 * (gamma - 1.0)))
+    M2 = Mn2 / np.sin(beta - theta)
+    p_ratio = 1.0 + (2.0 * gamma / (gamma + 1.0)) * (Mn1**2 - 1.0)
+    t_ratio = p_ratio * ((2.0 + (gamma - 1.0) * Mn1**2) / ((gamma + 1.0) * Mn1**2))
+    # Total pressure ratio across oblique shock
+    num = ((gamma + 1.0) * Mn1**2 / 2.0) ** (gamma / (gamma - 1.0))
+    den = ((2.0 * gamma * Mn1**2 - (gamma - 1.0)) / (gamma + 1.0)) ** (1.0 / (gamma - 1.0))
+    p0_ratio = (num / den) ** (-1.0) if False else None
+    # Exact Prandtl / Anderson oblique p02/p01
+    term1 = ((gamma + 1.0) * Mn1**2 / ((gamma - 1.0) * Mn1**2 + 2.0)) ** (gamma / (gamma - 1.0))
+    term2 = ((gamma + 1.0) / (2.0 * gamma * Mn1**2 - (gamma - 1.0))) ** (1.0 / (gamma - 1.0))
+    p0_ratio = term1 * term2
+    ds_R = -np.log(p0_ratio)
+    return {
+        "beta_deg": np.degrees(beta),
+        "M2": M2,
+        "p2_p1": p_ratio,
+        "T2_T1": t_ratio,
+        "p02_p01": p0_ratio,
+        "ds_R": ds_R,
+    }
+
+def normal_shock_p0_ratio(M, gamma):
+    if M <= 1.0:
+        return 1.0
+    a = ((gamma + 1.0) * M**2 / ((gamma - 1.0) * M**2 + 2.0)) ** (gamma / (gamma - 1.0))
+    b = ((gamma + 1.0) / (2.0 * gamma * M**2 - (gamma - 1.0))) ** (1.0 / (gamma - 1.0))
+    return a * b
+
+st.title("A6: 2D Supersonic Diffuser & Oblique Shock Analyzer")
+st.caption("Compare ramp angles, weak oblique shock states, reflection loss, and total-pressure recovery.")
+
+with st.sidebar:
+    st.header("Flow & Ramp Inputs")
+    M1 = st.slider("Inlet Mach Number (M₁)", 1.4, 4.5, 2.4, 0.1)
+    gamma = st.selectbox("Specific Heat Ratio (γ)", [1.4, 1.33, 1.67], index=0)
+    reflections = st.checkbox("Include 1 wall-reflection loss approximation", value=True)
+    st.subheader("Three Ramp Angles (θ, deg)")
+    r1 = st.number_input("Ramp 1 (θ₁)", 1.0, 35.0, 8.0, 0.5)
+    r2 = st.number_input("Ramp 2 (θ₂)", 1.0, 35.0, 14.0, 0.5)
+    r3 = st.number_input("Ramp 3 (θ₃)", 1.0, 35.0, 20.0, 0.5)
+
+theta_max_deg = np.degrees(max_deflection_rad(M1, gamma)[0])
+st.info(f"Max attached deflection θ_max at M₁ = {M1:.2f}: **{theta_max_deg:.2f}°**")
+
+rows = []
+for name, th in [("Ramp 1", r1), ("Ramp 2", r2), ("Ramp 3", r3)]:
+    st_res = oblique_state(M1, th, gamma)
+    if st_res is None:
+        rows.append({"Ramp": name, "θ (deg)": th, "Status": "Detached / Invalid"})
+        continue
+    refl_factor = oblique_state(st_res["M2"], th, gamma)["p02_p01"] if (reflections and st_res["M2"] > 1.0 and oblique_state(st_res["M2"], th, gamma)) else 1.0
+    pitot_ref = normal_shock_p0_ratio(M1, gamma)
+    rows.append({
+        "Ramp": name,
+        "θ (deg)": th,
+        "Status": "Attached (Weak)",
+        "β (deg)": round(st_res["beta_deg"], 2),
+        "M₂": round(st_res["M2"], 3),
+        "p₂/p₁": round(st_res["p2_p1"], 3),
+        "p₀,ramp/p₀₁": round(st_res["p02_p01"], 4),
+        "p₀,total/p₀₁": round(st_res["p02_p01"] * refl_factor, 4),
+        "Pitot Ref": round(pitot_ref, 4),
+        "Δs/R": round(st_res["ds_R"], 4),
+    })
+
+df = pd.DataFrame(rows)
+
+tab1, tab2, tab3 = st.tabs(["Comparison Table & CSV", "Angle Sweep Plot", "Governing Equations"])
+
+with tab1:
+    st.dataframe(df, use_container_width=True)
+    st.download_button(
+        "Download Ramp Comparison CSV",
+        df.to_csv(index=False).encode("utf-8"),
+        file_name="a6_diffuser_ramps.csv",
+        mime="text/csv",
+    )
+
+with tab2:
+    thetas = np.linspace(1.0, min(35.0, theta_max_deg - 0.1), 80)
+    rec, p2p1 = [], []
+    for th in thetas:
+        res = oblique_state(M1, th, gamma)
+        rec.append(res["p02_p01"] if res else np.nan)
+        p2p1.append(res["p2_p1"] if res else np.nan)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
+    fig.subplots_adjust(wspace=0.3)
+    ax1.plot(thetas, rec, label="p₀₂/p₀₁")
+    ax1.axhline(normal_shock_p0_ratio(M1, gamma), linestyle="--", label="Normal shock ref")
+    ax1.set_xlabel("Ramp angle θ (deg)")
+    ax1.set_ylabel("Total pressure recovery")
+    ax1.legend()
+    ax1.grid(True, alpha=0.3)
+
+    ax2.plot(thetas, p2p1, color="tab:orange")
+    ax2.set_xlabel("Ramp angle θ (deg)")
+    ax2.set_ylabel("Static pressure ratio p₂/p₁")
+    ax2.grid(True, alpha=0.3)
+
+    st.pyplot(fig, clear_figure=True)
+    plt.close(fig)
+
+with tab3:
+    st.markdown(
+        """
+        - **θ–β–M relation:** $\\tan\\theta = 2\\cot\\beta \\frac{M_1^2\\sin^2\\beta - 1}{M_1^2(\\gamma + \\cos 2\\beta) + 2}$
+        - **Static pressure jump:** $\\frac{p_2}{p_1} = 1 + \\frac{2\\gamma}{\\gamma+1}(M_{n1}^2 - 1)$, $M_{n1} = M_1\\sin\\beta$
+        - **Entropy rise & recovery:** $\\frac{\\Delta s}{R} = -\\ln\\left(\\frac{p_{02}}{p_{01}}\\right)$
+        """
+    )
